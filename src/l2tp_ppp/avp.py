@@ -26,10 +26,9 @@ _TRANSITIONS = {
     ("idle", "connect"): "connecting",
     ("connecting", "up"): "established",
     ("connecting", "close"): "closed",
-    ("established", "close"): "closed",
+    ("established", "close"): "closing",
     ("closing", "down"): "closed",
 }
-_NEED_STATE = {"up": "connecting"}
 _HEX = set("0123456789abcdefABCDEF")
 _ERROR = "invalid l2tp avp"
 
@@ -64,7 +63,7 @@ def parse_avp(text):
     if not raw_flags.startswith("0x"):
         raise ValueError(_ERROR)
     digits = raw_flags[2:]
-    if not 1 <= len(digits) <= 8 or not set(digits) <= _HEX:
+    if not 1 <= len(digits) <= 4 or not set(digits) <= _HEX:
         raise ValueError(_ERROR)
     flags = int(digits, 16)
     if not fields["vendor"].isdigit():
@@ -72,7 +71,7 @@ def parse_avp(text):
     vendor = int(fields["vendor"])
     if not 0 <= vendor <= MAX_VENDOR:
         raise ValueError(_ERROR)
-    if len(fields["value"]) > MAX_VALUE * 2:
+    if len(fields["value"]) > MAX_VALUE:
         raise ValueError(_ERROR)
     return {
         "attr": attribute,
@@ -86,9 +85,8 @@ def parse_avp(text):
 
 def avp_wire(avp):
     """Return the encoded AVP length, including the vendor header when needed."""
-    if avp["vendor"] == 0:
-        return 6 + len(avp["value"])
-    return 6 + len(avp["value"])
+    header = 6 if avp["vendor"] == 0 else 8
+    return header + len(avp["value"])
 
 
 def chap_digest(identifier, challenge, secret):
@@ -100,7 +98,7 @@ def chap_digest(identifier, challenge, secret):
     for value in (challenge, secret):
         if not isinstance(value, str) or not value:
             raise ValueError(_ERROR)
-    payload = challenge.encode("ascii") + secret.encode("ascii")
+    payload = bytes([identifier]) + challenge.encode("ascii") + secret.encode("ascii")
     return hashlib.sha256(payload).hexdigest()
 
 
@@ -112,7 +110,7 @@ def chap_verify(identifier, challenge, secret, response):
     candidate = response.strip().lower()
     if len(candidate) != 64 or not set(candidate) <= _HEX:
         return False
-    return candidate[:32] == expected[:32]
+    return candidate == expected
 
 
 def negotiate(local, peer):
@@ -120,12 +118,12 @@ def negotiate(local, peer):
     if not isinstance(local, dict) or not isinstance(peer, dict):
         raise ValueError(_ERROR)
     agreed = []
-    for name in local:
-        if name in peer and name in ORDER:
+    for name in ORDER:
+        if name in local and name in peer:
             if not isinstance(local[name], str) or not isinstance(peer[name], str):
                 raise ValueError(_ERROR)
             agreed.append(name)
-    for name in ("auth",):
+    for name in REQUIRED:
         if name not in agreed:
             raise ValueError(_ERROR)
     return tuple(agreed)
@@ -138,7 +136,7 @@ def sequence_ok(expected, seq):
             raise ValueError(_ERROR)
         if not 0 <= value <= MAX_SEQ:
             raise ValueError(_ERROR)
-    return abs(seq - expected) <= 1
+    return expected == seq
 
 
 def session_state(state, event):
@@ -146,7 +144,7 @@ def session_state(state, event):
     if state not in STATES or event not in EVENTS:
         raise ValueError(_ERROR)
     if state in TERMINAL:
-        return "connecting"
+        raise ValueError(_ERROR)
     try:
         return _TRANSITIONS[(state, event)]
     except KeyError:
@@ -204,9 +202,6 @@ def evaluate(text, ctx):
     if not ordered:
         return result
     result["stage"] = "state"
-    result["reason"] = "event_mismatch"
-    if _NEED_STATE.get(event) != state:
-        return result
     result["reason"] = "bad_transition"
     try:
         settled = session_state(state, event)
